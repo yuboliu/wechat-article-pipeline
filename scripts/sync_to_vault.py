@@ -95,22 +95,16 @@ def safe_name(title: str) -> str:
     return name.rstrip(". ")
 
 
-def detect_vault_eol(vault: Path, max_files: int = 80, max_bytes: int = 65536) -> str:
-    """探测 vault 里已有 .md 的主流行尾，返回 ``"\\r\\n"`` 或 ``"\\n"``。
+def _count_eol(root: Path, max_files: int = 80, max_bytes: int = 65536) -> tuple:
+    """统计 root 下已有 .md 的行尾分布，返回 (CRLF 行数, 裸 LF 行数, 样本文件数)。
 
-    为什么不能写死：旧版写死 ``newline="\\n"``，注释还写着「vault 既有笔记统一 LF」，
-    但 2026-11-06 实测本机 28 篇公众号笔记里 27 篇是 CRLF（Obsidian 在 Windows 上
-    保存的），只有最早一篇是 LF —— 新落库的笔记因此与全库不一致，`git diff` 和
-    OneDrive 版本比对时整篇都算「改动」（pitfalls #69）。
-
-    探测而不是猜：扫前 80 个非点目录下的 .md，按**行数**（不是文件数）取多者 ——
-    一篇长文比十篇短文更能代表库内习惯。一个样本都没有时按 Windows 惯例取 CRLF。
+    点目录（.obsidian/ 之类）不参与投票；每个文件只读前 max_bytes 字节。
+    任何一个样本都没读到时返回 (0, 0, 0)，由调用方决定回落。
     """
-    crlf = lf = 0
-    seen = 0
+    crlf = lf = seen = 0
     try:
-        for p in vault.rglob("*.md"):
-            if any(part.startswith(".") for part in p.relative_to(vault).parts):
+        for p in root.rglob("*.md"):
+            if any(part.startswith(".") for part in p.relative_to(root).parts):
                 continue
             try:
                 data = p.read_bytes()[:max_bytes]
@@ -123,10 +117,53 @@ def detect_vault_eol(vault: Path, max_files: int = 80, max_bytes: int = 65536) -
             if seen >= max_files:
                 break
     except (OSError, ValueError):
-        return "\r\n"
+        return 0, 0, 0
+    return crlf, lf, seen
+
+
+def _pick_eol(crlf: int, lf: int) -> str:
+    """按行数取主流；一个样本都没有时按 Windows 惯例取 CRLF。"""
     if crlf == 0 and lf == 0:
         return "\r\n"
     return "\r\n" if crlf >= lf else "\n"
+
+
+def detect_vault_eol(vault: Path, max_files: int = 80, max_bytes: int = 65536) -> str:
+    """探测 vault 里已有 .md 的主流行尾，返回 ``"\\r\\n"`` 或 ``"\\n"``。
+
+    为什么不能写死：旧版写死 ``newline="\\n"``，注释还写着「vault 既有笔记统一 LF」，
+    但 2026-11-06 实测本机 28 篇公众号笔记里 27 篇是 CRLF（Obsidian 在 Windows 上
+    保存的），只有最早一篇是 LF —— 新落库的笔记因此与全库不一致，`git diff` 和
+    OneDrive 版本比对时整篇都算「改动」（pitfalls #69）。
+
+    探测而不是猜：扫前 80 个非点目录下的 .md，按**行数**（不是文件数）取多者 ——
+    一篇长文比十篇短文更能代表库内习惯。一个样本都没有时按 Windows 惯例取 CRLF。
+
+    注意（pitfalls #75）：**落库不要直接用这个函数**，用 `detect_note_eol()`。
+    本函数扫的是整个 vault，而新笔记真正的邻居只有落库目录 —— 范围错了会投错。
+    """
+    return _pick_eol(*_count_eol(vault, max_files, max_bytes)[:2])
+
+
+def detect_note_eol(vault: Path, folder: str = None, max_files: int = 80,
+                    max_bytes: int = 65536) -> str:
+    """探测**新笔记该用**的行尾：优先看落库目录（真正的邻居），样本不足再回落全库。
+
+    为什么要限定范围（pitfalls #75）：2026-12-08 实测本机 vault，全库按行是
+    LF 25354 / CRLF 18004（`【12】工作库`、`【13】文档库` 那批是 LF），于是
+    `detect_vault_eol()` 投出 LF；但 `【15】公众号` 落库目录内是 CRLF 31 篇 / LF 2 篇
+    （按行 7003 : 657）。扫全库等于让**别的目录**替新笔记做决定，写出来的笔记与
+    同目录的邻居整篇不一致。
+
+    ``folder`` 是相对 vault 的落点（如 ``【15】公众号/【033】标题``），取其父目录
+    即落库的一级目录；该目录没有 .md 样本时才回落到整个 vault（首篇落库的场景）。
+    """
+    if folder:
+        sibling = (vault / folder).parent
+        crlf, lf, seen = _count_eol(sibling, max_files, max_bytes)
+        if seen:
+            return _pick_eol(crlf, lf)
+    return detect_vault_eol(vault, max_files, max_bytes)
 
 
 def create_note(vault: Path, title: str, content: str = "", folder: str = None,
@@ -143,9 +180,10 @@ def create_note(vault: Path, title: str, content: str = "", folder: str = None,
         fm["tags"] = tags
 
     full_content = format_frontmatter(fm) + content
-    # 行尾跟随 vault 现状（不写死）：先把内容归一成 LF，再整体翻成目标行尾。
+    # 行尾跟随**落库目录**现状（不写死）：先把内容归一成 LF，再整体翻成目标行尾。
     # newline="" 关掉写入端的换行翻译，否则 "\r\n" 会被二次翻成 "\r\r\n"。
-    eol = detect_vault_eol(vault)
+    # 探测范围是 folder 的父目录（落库的一级目录），不是整个 vault —— 见 pitfalls #75。
+    eol = detect_note_eol(vault, folder)
     body = full_content.replace("\r\n", "\n").replace("\n", eol)
     with open(note_path, "w", encoding="utf-8", newline="") as f:
         f.write(body)

@@ -128,6 +128,120 @@ class CliEolTest(unittest.TestCase):
                          "不应残留裸 LF（主流程的兜底归一化会把它改回 LF）")
         self.assertNotIn(b"\r\r\n", data)
 
+    def test_cli_follows_subfolder_not_whole_vault(self):
+        """落库目录是 CRLF、其余目录是 LF 时，必须跟**落库目录**（pitfalls #75）。
+
+        复现 2026-12-08 的真机分布：全库按行 LF 多（工作库/文档库那批），
+        但【15】公众号里 31 篇 CRLF / 2 篇 LF。扫全库会投出 LF，写出来的笔记与
+        同目录邻居整篇不一致 —— 探测范围必须是新笔记真正的邻居。
+        """
+        root = Path(self.tmp.name)
+        vault = root / "vault2"
+        sub = vault / "【15】公众号"
+        sub.mkdir(parents=True)
+        (vault / ".obsidian").mkdir()
+        # 落库目录：CRLF（少量）
+        for i in range(2):
+            (sub / ("pub%d.md" % i)).write_bytes("甲\r\n乙\r\n".encode("utf-8"))
+        # 其余目录：LF，且**行数明显占多数**（模拟工作库/文档库那批）
+        # 注意不能是平票：旧代码 `crlf >= lf` 平票会投 CRLF，那样测不出 bug。
+        for i in range(10):
+            (vault / ("other%d.md" % i)).write_bytes(
+                "甲\n乙\n丙\n丁\n戊\n己\n".encode("utf-8"))
+
+        base = root / "output2"
+        d = base / "测试标题"
+        d.mkdir(parents=True)
+        (d / "测试标题.obsidian.md").write_text(
+            self.FRONT + "# 测试标题\n\n## 一节\n\n正文一段。\n", encoding="utf-8")
+
+        script = os.path.join(HERE, "..", "..", "scripts", "sync_to_vault.py")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        r = subprocess.run(
+            [sys.executable, script, "测试标题",
+             "--base", str(base), "--vault", str(vault),
+             "--subfolder", "【15】公众号"],
+            capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+        notes = list(sub.glob("【001】测试标题/*.md"))
+        self.assertEqual(1, len(notes), "应落在 【001】测试标题/ 下：%s" % list(sub.iterdir()))
+        data = notes[0].read_bytes()
+        self.assertGreater(data.count(b"\r\n"), 0, "应跟随落库目录的 CRLF，而不是全库的 LF")
+        self.assertEqual(0, data.count(b"\n") - data.count(b"\r\n"), "不应残留裸 LF")
+        self.assertNotIn(b"\r\r\n", data)
+
+    def test_cli_first_note_in_empty_subfolder_falls_back_to_vault(self):
+        """落库目录还没有任何 .md（首篇）时，回落到全库探测，不至于没样本就瞎猜。"""
+        root = Path(self.tmp.name)
+        vault = root / "vault3"
+        sub = vault / "【15】公众号"
+        sub.mkdir(parents=True)
+        (vault / ".obsidian").mkdir()
+        for i in range(3):
+            (vault / ("n%d.md" % i)).write_bytes("甲\r\n乙\r\n".encode("utf-8"))
+
+        base = root / "output3"
+        d = base / "测试标题"
+        d.mkdir(parents=True)
+        (d / "测试标题.obsidian.md").write_text(
+            self.FRONT + "# 测试标题\n\n## 一节\n\n正文一段。\n", encoding="utf-8")
+
+        script = os.path.join(HERE, "..", "..", "scripts", "sync_to_vault.py")
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        r = subprocess.run(
+            [sys.executable, script, "测试标题",
+             "--base", str(base), "--vault", str(vault),
+             "--subfolder", "【15】公众号"],
+            capture_output=True, text=True, encoding="utf-8", env=env)
+        self.assertEqual(0, r.returncode, r.stdout + r.stderr)
+
+        notes = list(sub.glob("【001】测试标题/*.md"))
+        self.assertEqual(1, len(notes))
+        data = notes[0].read_bytes()
+        self.assertGreater(data.count(b"\r\n"), 0, "应回落到全库的 CRLF")
+        self.assertNotIn(b"\r\r\n", data)
+
+
+@unittest.skipIf(sv is None, "sync_to_vault 依赖未安装")
+class DetectNoteEolTest(unittest.TestCase):
+    """`detect_note_eol()` 的范围语义：只看落库目录，样本不足才回落全库。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.vault = Path(self.tmp.name)
+        (self.vault / "【15】公众号").mkdir(parents=True)
+        (self.vault / ".obsidian").mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_subfolder_wins_over_vault(self):
+        (self.vault / "【15】公众号" / "a.md").write_bytes("甲\r\n乙\r\n".encode("utf-8"))
+        for i in range(10):
+            (self.vault / ("lf%d.md" % i)).write_bytes(
+                "甲\n乙\n丙\n丁\n戊\n己\n".encode("utf-8"))
+        # 全库是 LF 多数，落库目录是 CRLF —— 必须跟落库目录
+        self.assertEqual("\r\n", sv.detect_note_eol(self.vault, "【15】公众号/【001】x"))
+
+    def test_empty_subfolder_falls_back(self):
+        for i in range(3):
+            (self.vault / ("lf%d.md" % i)).write_bytes("甲\n乙\n".encode("utf-8"))
+        self.assertEqual("\n", sv.detect_note_eol(self.vault, "【15】公众号/【001】x"))
+
+    def test_no_folder_falls_back_to_vault(self):
+        (self.vault / "【15】公众号" / "a.md").write_bytes("甲\r\n乙\r\n".encode("utf-8"))
+        for i in range(10):
+            (self.vault / ("lf%d.md" % i)).write_bytes(
+                "甲\n乙\n丙\n丁\n戊\n己\n".encode("utf-8"))
+        self.assertEqual("\n", sv.detect_note_eol(self.vault))
+
+    def test_dot_dirs_still_ignored(self):
+        (self.vault / "【15】公众号" / "a.md").write_bytes("甲\r\n乙\r\n".encode("utf-8"))
+        for i in range(10):
+            (self.vault / ".obsidian" / ("c%d.md" % i)).write_bytes(b"a\nb\nc\n")
+        self.assertEqual("\r\n", sv.detect_note_eol(self.vault, "【15】公众号/【001】x"))
+
 
 if __name__ == "__main__":
     unittest.main()
